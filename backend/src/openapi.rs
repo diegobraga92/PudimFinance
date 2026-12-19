@@ -54,6 +54,8 @@ use crate::routes::transactions;
 #[openapi(
     paths(
         health::health_handler,
+        health::live_handler,
+        health::ready_handler,
         health::metrics_handler_doc,
         categories::list_categories,
         categories::get_category,
@@ -131,6 +133,8 @@ use crate::routes::transactions;
     components(schemas(
         health::HealthResponse,
         health::HealthError,
+        health::LivenessResponse,
+        health::ReadinessResponse,
         RegisterRequest,
         LoginRequest,
         GoogleAuthRequest,

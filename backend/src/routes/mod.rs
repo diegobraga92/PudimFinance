@@ -1,6 +1,8 @@
 pub mod accounts;
 pub mod audit;
 pub mod auth;
+#[cfg(test)]
+mod auth_db_tests;
 pub mod budgets;
 pub mod categories;
 pub mod credit_cards;

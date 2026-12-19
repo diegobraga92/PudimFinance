@@ -1,0 +1,86 @@
+# Production gateway.
+#
+# Listens on 8080 inside the container; Compose publishes it on 127.0.0.1 only.
+# TLS is terminated in front by `tailscale serve` (HTTPS on the tailnet) or any
+# other reverse proxy on the host. The gateway never exposes /metrics,
+# /swagger-ui, or /api-docs.
+{
+	admin off
+	servers {
+		# `tailscale serve` proxies to the published loopback port, which Docker
+		# forwards from the bridge gateway (a private address). Tailscale
+		# overwrites X-Forwarded-For with the tailnet client address; strict
+		# right-to-left parsing ignores any spoofed leading entries.
+		trusted_proxies static private_ranges
+		trusted_proxies_strict
+	}
+}
+
+:8080 {
+	encode zstd gzip
+
+	header {
+		-Server
+		-X-Powered-By
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Permissions-Policy "camera=(self), microphone=(), geolocation=()"
+		Cross-Origin-Opener-Policy "same-origin"
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; worker-src 'self' blob:; connect-src 'self' https://cdn.jsdelivr.net; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+	}
+
+	# Receipt and reconciliation payloads are JSON and can be a few hundred KB.
+	request_body {
+		max_size 10MB
+	}
+
+	# Gateway liveness probe used by Compose.
+	handle /healthz {
+		respond "ok" 200
+	}
+
+	# Diagnostics and admin endpoints are not routed.
+	@blocked path /metrics /metrics/* /swagger-ui /swagger-ui/* /api-docs /api-docs/*
+	handle @blocked {
+		respond "Not Found" 404
+	}
+
+	handle /api/* {
+		reverse_proxy backend:3000 {
+			health_uri /readyz
+			health_interval 15s
+			health_timeout 3s
+			# Send the sanitized client IP only, so the backend's rate limiter
+			# keys on the real tailnet client and not on a forwarded chain.
+			header_up X-Forwarded-For {client_ip}
+			header_up X-Real-IP {client_ip}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 35s
+			}
+		}
+	}
+
+	handle /health {
+		reverse_proxy backend:3000 {
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 35s
+			}
+		}
+	}
+
+	handle /livez {
+		reverse_proxy backend:3000
+	}
+
+	handle /readyz {
+		reverse_proxy backend:3000
+	}
+
+	handle {
+		reverse_proxy web:8080
+	}
+}

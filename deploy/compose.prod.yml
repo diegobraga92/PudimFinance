@@ -1,0 +1,131 @@
+# Production stack for a single private host.
+#
+# Usage (from the repository root):
+#   cp deploy/.env.example deploy/.env
+#   # edit deploy/.env, then chmod 600 deploy/.env
+#   docker compose --env-file deploy/.env -f deploy/compose.prod.yml up -d --build
+#
+# Only the gateway is reachable from the host, and only on the loopback
+# interface; publish it to the tailnet with `tailscale serve`.
+# Distinct project name so the production containers, networks, and pgdata
+# volume never collide with the development stack in the repository root.
+name: pudimfinance-prod
+
+services:
+  postgres:
+    image: postgres:18.6-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in deploy/.env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+      POSTGRES_DB: ${POSTGRES_DB:-pudimfinance}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    networks:
+      - data
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /run/postgresql
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    mem_limit: 512m
+
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    image: pudimfinance/backend:prod
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Production hardening is forced here so the env file cannot drift.
+      APP_ENV: production
+      SERVER_HOST: 0.0.0.0
+      SERVER_PORT: "3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - data
+      - app
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    deploy:
+      replicas: ${BACKEND_REPLICAS:-1}
+    mem_limit: 512m
+
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/web/Dockerfile
+      args:
+        # Empty means same-origin: the gateway routes /api to the backend.
+        VITE_API_BASE_URL: ""
+    image: pudimfinance/web:prod
+    restart: unless-stopped
+    networks:
+      - app
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+
+  gateway:
+    image: caddy:2.11.9-alpine
+    restart: unless-stopped
+    ports:
+      # Loopback only. Put a TLS terminator (tailscale serve) in front.
+      - "127.0.0.1:${GATEWAY_PORT:-8080}:8080"
+    volumes:
+      - ./gateway/Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+    networks:
+      - app
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /config
+      - /data
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    mem_limit: 128m
+
+networks:
+  # PostgreSQL is only reachable from the backend container.
+  data:
+    internal: true
+  # Gateway, web, and backend communicate here.
+  app: {}
+
+volumes:
+  pgdata:

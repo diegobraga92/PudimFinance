@@ -6,11 +6,34 @@ const SERVER_URL_KEY = 'pudim_server_url';
 
 let cached: string | null = null;
 
+/** True when the current page itself is served over HTTPS. */
+function isHttpsPage(): boolean {
+  try {
+    return typeof window !== 'undefined' && window.location.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True when `url` would be blocked as mixed content from the current page.
+ *
+ * Browsers refuse `http://` fetches from an `https://` page, so callers use
+ * this to reject such addresses with a clear message (and to ignore stale
+ * plain-HTTP values saved before the app moved behind TLS).
+ */
+export function isMixedContentUrl(url: string): boolean {
+  return isHttpsPage() && /^http:\/\//i.test(url);
+}
+
 /** Default from the environment, or localhost for dev. */
 export function getDefaultServerUrl(): string {
   const env = (import.meta as { env?: { VITE_API_BASE_URL?: string } }).env;
-  // `??` (not `||`) so an explicitly empty value means same-origin requests.
-  return env?.VITE_API_BASE_URL ?? 'http://localhost:3000';
+  // `!== undefined` (not `||`) so an explicitly empty value means same-origin
+  // requests. Without a build-time value, an HTTPS page defaults to same-origin
+  // instead of an unreachable `http://localhost:3000`.
+  if (env?.VITE_API_BASE_URL !== undefined) return env.VITE_API_BASE_URL;
+  return isHttpsPage() ? '' : 'http://localhost:3000';
 }
 
 /** Normalizes a user-entered server address. Returns '' for blank input. */
@@ -25,9 +48,10 @@ export function normalizeServerUrl(raw: string): string {
   // Apply punctuation cleanup twice so values such as `host:3000./` are also
   // normalized without preserving either delimiter.
   url = url.replace(/\/+$/, '').replace(/[.,;]+$/, '').replace(/\/+$/, '');
-  // Add protocol if missing so 192.168.1.100:3000 becomes http://192.168.1.100:3000
+  // Add a protocol if missing. HTTPS pages default to https:// so the address
+  // is usable instead of becoming mixed content; plain dev uses http://.
   if (!/^https?:\/\//i.test(url)) {
-    url = `http://${url}`;
+    url = `${isHttpsPage() ? 'https' : 'http'}://${url}`;
   }
   return url;
 }
@@ -38,7 +62,10 @@ export async function getApiBaseUrl(): Promise<string> {
   try {
     const stored = localStorage.getItem(SERVER_URL_KEY);
     const normalized = stored ? normalizeServerUrl(stored) : '';
-    cached = normalized || getDefaultServerUrl();
+    // Ignore stale plain-HTTP addresses saved while the app was served over
+    // HTTPS; they would fail every request as mixed content.
+    const usable = normalized && !isMixedContentUrl(normalized) ? normalized : '';
+    cached = usable || getDefaultServerUrl();
   } catch {
     cached = getDefaultServerUrl();
   }
@@ -51,6 +78,9 @@ export async function setApiBaseUrl(raw: string): Promise<string> {
   if (!normalized) {
     throw new Error('Server address cannot be empty');
   }
+  if (isMixedContentUrl(normalized)) {
+    throw new Error('This page is served over HTTPS. Use an https:// server address.');
+  }
   localStorage.setItem(SERVER_URL_KEY, normalized);
   cached = normalized;
   logEvent('info', 'server', `server address set to ${normalized}`);
@@ -60,7 +90,7 @@ export async function setApiBaseUrl(raw: string): Promise<string> {
 /** Pings the backend `/health` endpoint to verify a server address works. */
 export async function testServerConnection(raw: string): Promise<boolean> {
   const url = normalizeServerUrl(raw);
-  if (!url) return false;
+  if (!url || isMixedContentUrl(url)) return false;
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 8000);

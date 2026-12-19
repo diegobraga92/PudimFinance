@@ -8,7 +8,9 @@ default-run = "backend"
 axum = { version = "0.8", features = ["macros", "multipart"] }
 reqwest = { version = "0.13", default-features = false, features = ["form", "json", "native-tls"] }
 tokio = { version = "1", features = ["full"] }
-tower-http = { version = "0.7", features = ["cors", "trace"] }
+tower-http = { version = "0.7", features = ["cors", "trace", "timeout"] }
+url = "2"
+sha2 = "0.10"
 
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "uuid", "chrono", "migrate", "macros", "rust_decimal"] }
 
@@ -41,6 +43,9 @@ argon2 = { version = "0.5", features = ["std"] }
 
 utoipa = { version = "5", features = ["axum_extras", "chrono", "uuid", "decimal"] }
 utoipa-swagger-ui = { version = "9", features = ["axum"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 
 [[bin]]
 name = "backend"

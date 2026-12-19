@@ -6,7 +6,8 @@ services:
       POSTGRES_PASSWORD: pudim
       POSTGRES_DB: pudimfinance
     ports:
-      - "${PG_PORT:-5432}:5432"
+      # Loopback only: containers and host tools connect locally, not the LAN.
+      - "127.0.0.1:${PG_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql
     healthcheck:
@@ -22,8 +23,8 @@ services:
       RABBITMQ_DEFAULT_USER: pudim
       RABBITMQ_DEFAULT_PASS: pudim
     ports:
-      - "${RABBIT_PORT:-5672}:5672"
-      - "${RABBIT_MGMT_PORT:-15672}:15672"
+      - "127.0.0.1:${RABBIT_PORT:-5672}:5672"
+      - "127.0.0.1:${RABBIT_MGMT_PORT:-15672}:15672"
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 10s
@@ -40,6 +41,7 @@ services:
     environment:
       DATABASE_URL: postgres://pudim:pudim@postgres:5432/pudimfinance
       RABBITMQ_URL: amqp://pudim:pudim@rabbitmq:5672
+      APP_ENV: development
       SERVER_HOST: 0.0.0.0
       SERVER_PORT: 3000
       # JWT signing secret. Override with a long random value in production.
@@ -76,13 +78,17 @@ services:
     ports:
       - "${WEB_PORT:-5173}:80"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     restart: unless-stopped
 
+  # Observability is opt-in for local development:
+  #   docker compose --profile observability up -d
   prometheus:
     image: prom/prometheus:v2.53.0
+    profiles: ["observability"]
     ports:
-      - "${PROMETHEUS_PORT:-9090}:9090"
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
     volumes:
       - ./infra/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus_data:/prometheus
@@ -91,15 +97,19 @@ services:
       - '--storage.tsdb.path=/prometheus'
     depends_on:
       - backend
+    restart: unless-stopped
 
   grafana:
     image: grafana/grafana:11.1.0
+    profiles: ["observability"]
     ports:
-      - "${GRAFANA_PORT:-3001}:3000"
+      - "127.0.0.1:${GRAFANA_PORT:-3001}:3000"
     environment:
-      GF_SECURITY_ADMIN_USER: admin
-      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      # Override GRAFANA_ADMIN_PASSWORD in .env; the dev default is admin.
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
       GF_USERS_ALLOW_SIGN_UP: "false"
+    restart: unless-stopped
     volumes:
       - grafana_data:/var/lib/grafana
       - ./infra/grafana-dashboard.json:/var/lib/grafana/dashboards/dashboard.json:ro

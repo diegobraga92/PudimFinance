@@ -1,6 +1,7 @@
 use sqlx::PgPool;
 use std::sync::Arc;
 
+use crate::config::RegistrationMode;
 use crate::events::EventPublisher;
 use crate::google::GoogleVerifier;
 use crate::middleware::RateLimiterState;
@@ -18,4 +19,8 @@ pub struct AppState {
     pub rate_limiter: RateLimiterState,
     /// Google OAuth verifier, when Google sign-in is configured.
     pub google: Option<Arc<GoogleVerifier>>,
+    /// Whether registration (and Google auto-provisioning) is enabled.
+    pub registration_mode: RegistrationMode,
+    /// Whether forwarded client-IP headers are trusted for rate limiting.
+    pub trust_proxy_headers: bool,
 }

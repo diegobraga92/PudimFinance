@@ -991,8 +991,32 @@ export interface paths {
         /**
          * Returns the health status of the backend and its dependencies
          *     (PostgreSQL, RabbitMQ). Returns 200 if healthy, 503 if degraded.
+         * @description RabbitMQ is optional: when event publishing is disabled the `rabbitmq` field
+         *     is `"disabled"`; when enabled but unreachable it is `"connecting"` and the
+         *     check still succeeds.
          */
         get: operations["health_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/livez": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Liveness probe: returns 200 without touching any dependency.
+         * @description Suitable for container health checks and gateway upstream checks, which must
+         *     not fail just because PostgreSQL or RabbitMQ is briefly unavailable.
+         */
+        get: operations["live_handler"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1013,6 +1037,26 @@ export interface paths {
          * @description Stub only. The live endpoint is served by the main router.
          */
         get: operations["metrics_handler_doc"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/readyz": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Readiness probe: returns 200 when PostgreSQL is reachable, 503 otherwise.
+         * @description RabbitMQ is optional and never affects readiness.
+         */
+        get: operations["ready_handler"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1991,6 +2035,11 @@ export interface components {
              */
             transaction_id: string;
         };
+        /** @description Payload for the `/livez` liveness probe. */
+        LivenessResponse: {
+            /** @description Always `"ok"` while the process can serve requests. */
+            status: string;
+        };
         /** @description Login payload. */
         LoginRequest: {
             /** @description User email. */
@@ -2272,6 +2321,13 @@ export interface components {
              * @description Number of stores that sold it.
              */
             store_count: number;
+        };
+        /** @description Payload for the `/readyz` readiness probe. */
+        ReadinessResponse: {
+            /** @description PostgreSQL connection state (`"connected"` or `"disconnected"`). */
+            database: string;
+            /** @description `"ready"` when dependencies required for writes are reachable. */
+            status: string;
         };
         /** @description A receipt with its items. */
         ReceiptDetail: {
@@ -5354,6 +5410,26 @@ export interface operations {
             };
         };
     };
+    live_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Process is alive */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LivenessResponse"];
+                };
+            };
+        };
+    };
     metrics_handler_doc: {
         parameters: {
             query?: never;
@@ -5370,6 +5446,35 @@ export interface operations {
                 };
                 content: {
                     "text/plain": unknown;
+                };
+            };
+        };
+    };
+    ready_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Service is ready */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReadinessResponse"];
+                };
+            };
+            /** @description PostgreSQL is unreachable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReadinessResponse"];
                 };
             };
         };

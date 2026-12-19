@@ -66,6 +66,9 @@ signing secrets and OAuth configuration.
 ## Browser build
 
 `desktop/Dockerfile.web` builds the frontend and `desktop/nginx.conf` serves it.
+For production, `deploy/web/Dockerfile` builds an unprivileged static-only image
+(`deploy/web/nginx.conf`, no admin/metrics proxying) behind the gateway in
+`deploy/gateway/Caddyfile`; see `docs/runbooks/deployment.md`.
 The Compose `web` service uses an empty `VITE_API_BASE_URL`, so nginx proxies
 `/api`, `/health`, `/metrics`, `/swagger-ui`, and `/api-docs/` to `backend:3000`.
 

@@ -24,9 +24,10 @@ backend/       Rust API, migrations, tests, and OpenAPI generator
 desktop/       React/Tauri client and Android native plugin
 shared/        Shared translations and icon identifiers
 api/openapi/   Generated OpenAPI contract
+deploy/        Hardened production Compose stack, gateway config, web image
 infra/         Partial AWS/Terraform foundation
 docs/          ADRs, runbooks, security, SLO, and operational notes
-scripts/       Local development, CI, backup, load, and recovery helpers
+scripts/       Local development, CI, backup, restore, load, and recovery helpers
 ```
 
 ## Quickstart with Docker Compose
@@ -57,9 +58,23 @@ Default endpoints:
 | Prometheus metrics | http://localhost:3000/metrics |
 | Grafana | http://localhost:3001 |
 
-The API requires a JWT for `/api/*` routes except `/api/auth/*`. Register an
-account from the client or through the authentication endpoints. Tokens use the
-native keyring/Keystore in Tauri builds and `localStorage` in a browser.
+Every route requires a Bearer access token except the exact public endpoints
+`/health`, `/livez`, `/readyz`, `/metrics`, and `/api/auth/{login,register,refresh,google,providers}`.
+`/api/auth/me` is authenticated. Register an account from the client or through
+the authentication endpoints. Access tokens live 15 minutes; refresh tokens
+rotate on every refresh and are rejected if presented as access tokens. Tokens
+use the native keyring/Keystore in Tauri builds and `localStorage` in a browser.
+
+### Private production deployment
+
+The hardened, private stack lives in [`deploy/`](deploy/): Compose services for
+PostgreSQL, the backend, an unprivileged static web image, and a Caddy gateway
+that exposes only a loopback port (put `tailscale serve` in front for TLS).
+Production defaults disable registration, API docs, metrics, RabbitMQ, and
+OpenTelemetry, and require a strong `JWT_SECRET` plus an explicit
+`CORS_ALLOWED_ORIGINS` allowlist. See
+[`docs/runbooks/deployment.md`](docs/runbooks/deployment.md) and
+[`deploy/.env.example`](deploy/.env.example).
 
 ### Google Sign-In
 
@@ -222,8 +237,10 @@ Back up the database with:
 ./scripts/backup.sh
 ```
 
-The script writes timestamped dumps under `backups/`; protect that directory and
-test restores regularly.
+The script writes timestamped, mode-`0600` dumps under `backups/`; set
+`BACKUP_PASSPHRASE` to encrypt them with AES-256. Restore with
+`./scripts/restore.sh <file>` (`RESTORE_FORCE=1` skips the prompt). Protect the
+dumps and test restores regularly.
 
 ## License
 

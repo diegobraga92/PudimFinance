@@ -2763,6 +2763,7 @@
           "Health"
         ],
         "summary": "Returns the health status of the backend and its dependencies\n(PostgreSQL, RabbitMQ). Returns 200 if healthy, 503 if degraded.",
+        "description": "RabbitMQ is optional: when event publishing is disabled the `rabbitmq` field\nis `\"disabled\"`; when enabled but unreachable it is `\"connecting\"` and the\ncheck still succeeds.",
         "operationId": "health_handler",
         "responses": {
           "200": {
@@ -2788,6 +2789,28 @@
         }
       }
     },
+    "/livez": {
+      "get": {
+        "tags": [
+          "Health"
+        ],
+        "summary": "Liveness probe: returns 200 without touching any dependency.",
+        "description": "Suitable for container health checks and gateway upstream checks, which must\nnot fail just because PostgreSQL or RabbitMQ is briefly unavailable.",
+        "operationId": "live_handler",
+        "responses": {
+          "200": {
+            "description": "Process is alive",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LivenessResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/metrics": {
       "get": {
         "tags": [
@@ -2801,6 +2824,38 @@
             "description": "Prometheus metrics in text format",
             "content": {
               "text/plain": {}
+            }
+          }
+        }
+      }
+    },
+    "/readyz": {
+      "get": {
+        "tags": [
+          "Health"
+        ],
+        "summary": "Readiness probe: returns 200 when PostgreSQL is reachable, 503 otherwise.",
+        "description": "RabbitMQ is optional and never affects readiness.",
+        "operationId": "ready_handler",
+        "responses": {
+          "200": {
+            "description": "Service is ready",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadinessResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "PostgreSQL is unreachable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadinessResponse"
+                }
+              }
             }
           }
         }
@@ -4629,6 +4684,19 @@
           }
         }
       },
+      "LivenessResponse": {
+        "type": "object",
+        "description": "Payload for the `/livez` liveness probe.",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "Always `\"ok\"` while the process can serve requests."
+          }
+        }
+      },
       "LoginRequest": {
         "type": "object",
         "description": "Login payload.",
@@ -5212,6 +5280,24 @@
             "type": "integer",
             "format": "int64",
             "description": "Number of stores that sold it."
+          }
+        }
+      },
+      "ReadinessResponse": {
+        "type": "object",
+        "description": "Payload for the `/readyz` readiness probe.",
+        "required": [
+          "status",
+          "database"
+        ],
+        "properties": {
+          "database": {
+            "type": "string",
+            "description": "PostgreSQL connection state (`\"connected\"` or `\"disconnected\"`)."
+          },
+          "status": {
+            "type": "string",
+            "description": "`\"ready\"` when dependencies required for writes are reachable."
           }
         }
       },

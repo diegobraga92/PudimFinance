@@ -89,6 +89,10 @@ jobs:
         working-directory: desktop
         run: npm ci
 
+      - name: Audit production and dev dependencies
+        working-directory: desktop
+        run: npm audit --audit-level=high
+
       - name: Typecheck (frontend)
         working-directory: desktop
         run: npm run typecheck
@@ -116,6 +120,10 @@ jobs:
       - name: Request timeout smoke
         working-directory: desktop
         run: npm run test:request-timeout
+
+      - name: Server URL normalization smoke
+        working-directory: desktop
+        run: npm run test:server-url
 
       - name: Category icon catalog smoke
         working-directory: desktop

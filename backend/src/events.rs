@@ -42,15 +42,39 @@ pub struct EventEntry {
 }
 
 /// RabbitMQ pool for publishing events.
+///
+/// An `EventPublisher` created with [`Self::disabled`] owns no pool and skips
+/// all broker work, so the optional broker dependency can be turned off with a
+/// single flag (`EVENTS_ENABLED=false`).
 #[derive(Clone)]
 pub struct EventPublisher {
-    pool: Pool,
+    pool: Option<Pool>,
+}
+
+/// Declares the ledger exchange on the given pool, returning an error suitable for logging.
+async fn declare_exchange(pool: &Pool) -> Result<()> {
+    let conn = pool.get().await?;
+    let channel = conn.create_channel().await?;
+    channel
+        .exchange_declare(
+            LEDGER_EXCHANGE.into(),
+            ExchangeKind::Fanout,
+            ExchangeDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+            FieldTable::default(),
+        )
+        .await?;
+    Ok(())
 }
 
 impl EventPublisher {
-    /// Creates a new publisher from the RMQ URL.
+    /// Creates a publisher backed by RabbitMQ at `rabbitmq_url`.
     ///
-    /// Panics if the pool cannot be created (the URL is malformed).
+    /// Panics if the pool cannot be created (the URL is malformed). The exchange
+    /// is declared in a background task that retries with capped backoff until
+    /// the broker is reachable.
     pub fn new(rabbitmq_url: &str) -> Self {
         // Build the pool via `deadpool_lapin::Config`; this is the supported way
         // to select the async runtime in deadpool-lapin 0.14+ (the runtime is
@@ -67,67 +91,63 @@ impl EventPublisher {
             .create_pool(ConnectionProperties::default, Runtime::Tokio1)
             .expect("Failed to create RabbitMQ pool");
 
-        let publisher = Self { pool };
+        let publisher = Self { pool: Some(pool) };
 
         // Best-effort async setup. Declare the exchange and spawn a task to
         // retry until connected (RabbitMQ may not be up yet at backend start).
-        let pool_clone = publisher.pool.clone();
+        let Some(pool_clone) = publisher.pool.clone() else {
+            return publisher;
+        };
         tokio::spawn(async move {
+            let mut delay = std::time::Duration::from_secs(5);
             loop {
-                match pool_clone.get().await {
-                    Ok(conn) => {
-                        let channel_result = conn.create_channel().await;
-                        match channel_result {
-                            Ok(channel) => {
-                                let declare_result = channel
-                                    .exchange_declare(
-                                        LEDGER_EXCHANGE.into(),
-                                        ExchangeKind::Fanout,
-                                        ExchangeDeclareOptions {
-                                            durable: true,
-                                            ..Default::default()
-                                        },
-                                        FieldTable::default(),
-                                    )
-                                    .await;
-                                match declare_result {
-                                    Ok(_) => {
-                                        info!("RabbitMQ exchange '{}' declared", LEDGER_EXCHANGE);
-                                        break;
-                                    }
-                                    Err(e) => {
-                                        warn!("Failed to declare exchange, retrying: {}", e);
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                warn!("Failed to create channel, retrying: {}", e);
-                            }
-                        }
+                match declare_exchange(&pool_clone).await {
+                    Ok(()) => {
+                        info!("RabbitMQ exchange '{}' declared", LEDGER_EXCHANGE);
+                        break;
                     }
-                    Err(e) => {
-                        warn!("RabbitMQ not reachable yet, retrying: {}", e);
+                    Err(error) => {
+                        warn!(
+                            "RabbitMQ setup failed, retrying in {}s: {}",
+                            delay.as_secs(),
+                            error
+                        );
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(std::time::Duration::from_secs(60));
             }
         });
 
         publisher
     }
 
+    /// Creates a publisher that never connects to RabbitMQ.
+    pub fn disabled() -> Self {
+        Self { pool: None }
+    }
+
+    /// Returns whether event publishing is enabled.
+    pub fn is_enabled(&self) -> bool {
+        self.pool.is_some()
+    }
+
     /// Publishes a `TransactionRecorded` event to the fanout exchange.
     ///
-    /// Returns `Ok(())` on success. If RabbitMQ is unavailable, logs a warning
-    /// and returns `Ok(())`. Events are recoverable from the DB `events` table,
-    /// so the ledger itself is never blocked on the broker.
+    /// Returns `Ok(())` on success. If RabbitMQ is unavailable or publishing is
+    /// disabled, logs a warning and returns `Ok(())`. Events are recoverable
+    /// from the DB `events` table, so the ledger itself is never blocked on the
+    /// broker.
     pub async fn publish_transaction_recorded(
         &self,
         event: &TransactionRecordedEvent,
     ) -> Result<()> {
+        let Some(pool) = &self.pool else {
+            return Ok(());
+        };
         let body = serde_json::to_vec(event)?;
 
-        match self.pool.get().await {
+        match pool.get().await {
             Ok(conn) => {
                 let channel_result = conn.create_channel().await;
                 match channel_result {
@@ -204,8 +224,14 @@ impl EventPublisher {
     }
 
     /// Returns whether RabbitMQ is currently reachable (used by health check).
+    ///
+    /// Returns `false` when publishing is disabled; callers should check
+    /// [`Self::is_enabled`] first to distinguish "disabled" from "unreachable".
     pub async fn is_healthy(&self) -> bool {
-        match self.pool.get().await {
+        let Some(pool) = &self.pool else {
+            return false;
+        };
+        match pool.get().await {
             Ok(conn) => conn.create_channel().await.is_ok(),
             Err(_) => false,
         }

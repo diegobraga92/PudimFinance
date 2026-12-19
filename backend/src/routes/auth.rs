@@ -4,14 +4,23 @@
 
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::auth;
+use crate::auth::{self, TokenKind};
+use crate::config::RegistrationMode;
 use crate::state::AppState;
+
+/// Grace period during which a just-rotated refresh token is still accepted.
+///
+/// Two tabs sharing one session may race to refresh the same token; the loser
+/// presents a token revoked milliseconds earlier. Within this window it receives
+/// a fresh rotation instead of triggering reuse detection.
+const REFRESH_GRACE_SECS: i64 = 60;
 
 /// Registration payload.
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -128,6 +137,142 @@ pub fn router() -> Router<AppState> {
         .route("/api/auth/me", axum::routing::get(me))
 }
 
+/// Session tokens created by a login, registration, or refresh rotation.
+struct SessionTokens {
+    access: String,
+    refresh: String,
+    refresh_id: Uuid,
+}
+
+/// Builds the JSON token response shared by every auth endpoint.
+fn session_response(
+    access: String,
+    refresh: String,
+    user: serde_json::Value,
+) -> Json<serde_json::Value> {
+    Json(json!({
+        "access_token": access,
+        "refresh_token": refresh,
+        "token_type": "Bearer",
+        "expires_in": auth::ACCESS_TOKEN_TTL_SECS,
+        "user": user,
+    }))
+}
+
+/// Returns whether a SQLx error is a PostgreSQL unique violation (SQLSTATE 23505).
+fn is_unique_violation(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|database_error| database_error.code())
+        .is_some_and(|code| code == "23505")
+}
+
+/// Minimal email validation: one `@`, non-empty local and domain parts, and a
+/// dotted domain without whitespace.
+fn is_valid_email(email: &str) -> bool {
+    if email.is_empty() || email.len() > 254 || email.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !local.contains('@')
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !domain.contains("..")
+}
+
+/// Password policy: 8 to 128 characters measured in Unicode scalar values.
+fn validate_password(password: &str) -> Result<(), &'static str> {
+    let length = password.chars().count();
+    if length < 8 {
+        return Err("Password must be at least 8 characters");
+    }
+    if length > 128 {
+        return Err("Password must be at most 128 characters");
+    }
+    Ok(())
+}
+
+/// Argon2 hash of a fixed dummy secret, verified for unknown accounts so the
+/// response time does not reveal whether an email is registered.
+fn dummy_password_hash() -> &'static str {
+    static HASH: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        auth::hash_password("pudimfinance-dummy-password").unwrap_or_default()
+    });
+    &HASH
+}
+
+/// Generic 401 used for every failed credential/refresh check.
+fn invalid_refresh_token() -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "Invalid or expired refresh token" })),
+    )
+}
+
+/// Generic 500 payload.
+fn internal_error(message: &'static str) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": message })),
+    )
+}
+
+/// Creates a signed access token and a rotating refresh token, persisting the
+/// refresh token row (keyed by its `jti`) on `conn`.
+async fn issue_session_tokens(
+    conn: &mut sqlx::PgConnection,
+    jwt_secret: &str,
+    user_id: Uuid,
+    email: &str,
+    role: &str,
+    family_id: Uuid,
+) -> anyhow::Result<SessionTokens> {
+    let access = auth::create_token(
+        jwt_secret,
+        user_id,
+        email,
+        role,
+        TokenKind::Access,
+        Uuid::new_v4(),
+        auth::ACCESS_TOKEN_TTL_SECS,
+    )?;
+    let refresh_id = Uuid::new_v4();
+    let refresh = auth::create_token(
+        jwt_secret,
+        user_id,
+        email,
+        role,
+        TokenKind::Refresh,
+        refresh_id,
+        auth::REFRESH_TOKEN_TTL_SECS,
+    )?;
+    let expires_at = Utc::now() + chrono::Duration::seconds(auth::REFRESH_TOKEN_TTL_SECS);
+
+    sqlx::query(
+        "INSERT INTO refresh_tokens (id, family_id, user_id, token_hash, expires_at)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(refresh_id)
+    .bind(family_id)
+    .bind(user_id)
+    .bind(auth::hash_token(&refresh))
+    .bind(expires_at)
+    .execute(&mut *conn)
+    .await?;
+
+    Ok(SessionTokens {
+        access,
+        refresh,
+        refresh_id,
+    })
+}
+
 /// Registers a new user.
 #[utoipa::path(
     post,
@@ -143,30 +288,34 @@ pub fn router() -> Router<AppState> {
 pub async fn register(
     State(state): State<AppState>,
     Json(payload): Json<RegisterRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
+    if state.registration_mode == RegistrationMode::Disabled {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Registration is disabled" })),
+        ));
+    }
     let email = payload.email.trim().to_lowercase();
-    if email.is_empty() || !email.contains('@') {
+    if !is_valid_email(&email) {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "A valid email is required" })),
         ));
     }
-    if payload.password.len() < 8 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Password must be at least 8 characters" })),
-        ));
+    if let Err(message) = validate_password(&payload.password) {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": message }))));
     }
 
     let password_hash = auth::hash_password(&payload.password).map_err(|e| {
         error!("Failed to hash password: {}", e);
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "Failed to register user" })),
-        )
+        internal_error("Failed to register user")
     })?;
 
     let user_id = Uuid::new_v4();
+    let mut transaction = state.pg_pool.begin().await.map_err(|e| {
+        error!("Failed to start registration transaction: {}", e);
+        internal_error("Failed to register user")
+    })?;
     let insert = sqlx::query(
         "INSERT INTO users (id, email, password_hash, display_name, role)
          VALUES ($1, $2, $3, $4, 'user')",
@@ -175,63 +324,53 @@ pub async fn register(
     .bind(&email)
     .bind(&password_hash)
     .bind(&payload.display_name)
-    .execute(&state.pg_pool)
+    .execute(&mut *transaction)
     .await;
 
     match insert {
         Ok(_) => {
-            let access = auth::create_token(
+            let session = issue_session_tokens(
+                &mut transaction,
                 &state.jwt_secret,
                 user_id,
                 &email,
                 "user",
-                auth::ACCESS_TOKEN_TTL_SECS,
+                Uuid::new_v4(),
             )
-            .map_err(|_| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": "token" })),
-                )
+            .await
+            .map_err(|e| {
+                error!("Failed to issue registration tokens: {:#}", e);
+                internal_error("Failed to register user")
             })?;
-            let refresh = auth::create_token(
-                &state.jwt_secret,
-                user_id,
-                &email,
-                "user",
-                auth::REFRESH_TOKEN_TTL_SECS,
-            )
-            .map_err(|_| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": "refresh" })),
-                )
+            transaction.commit().await.map_err(|e| {
+                error!("Failed to commit registration: {}", e);
+                internal_error("Failed to register user")
             })?;
+
             info!("Registered user {}", email);
-            Ok(Json(json!({
-                    "access_token": access,
-                    "refresh_token": refresh,
-                    "token_type": "Bearer",
-                    "expires_in": auth::ACCESS_TOKEN_TTL_SECS,
-            "user": {
-                "id": user_id,
-                "email": email,
-                "role": "user",
-                "display_name": payload.display_name,
-            },
-                })))
+            Ok((
+                StatusCode::CREATED,
+                session_response(
+                    session.access,
+                    session.refresh,
+                    json!({
+                        "id": user_id,
+                        "email": email,
+                        "role": "user",
+                        "display_name": payload.display_name,
+                    }),
+                ),
+            ))
         }
         Err(e) => {
-            if e.to_string().contains("duplicate key") {
+            if is_unique_violation(&e) {
                 return Err((
                     StatusCode::CONFLICT,
                     Json(json!({ "error": "Email already registered" })),
                 ));
             }
             error!("Failed to insert user: {}", e);
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "Failed to register user" })),
-            ))
+            Err(internal_error("Failed to register user"))
         }
     }
 }
@@ -273,65 +412,71 @@ pub async fn login(
                 )
             })?;
 
-    let user = row.ok_or((
-        StatusCode::UNAUTHORIZED,
-        Json(json!({ "error": "Invalid email or password" })),
-    ))?;
+    let invalid_credentials = || {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Invalid email or password" })),
+        )
+    };
+
+    let Some(user) = row else {
+        // Spend the same Argon2 cost as a real password check so response time
+        // does not disclose whether the email exists.
+        let _ = auth::verify_password(&payload.password, dummy_password_hash());
+        return Err(invalid_credentials());
+    };
 
     let Some(password_hash) = user.password_hash.as_deref() else {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "This account signs in with Google" })),
-        ));
+        // Google-only account: answer the same generic error as a wrong password.
+        let _ = auth::verify_password(&payload.password, dummy_password_hash());
+        return Err(invalid_credentials());
     };
 
     let valid = auth::verify_password(&payload.password, password_hash).unwrap_or(false);
     if !valid {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "Invalid email or password" })),
-        ));
+        return Err(invalid_credentials());
     }
 
-    let access = auth::create_token(
-        &state.jwt_secret,
-        user.id,
-        &email,
-        &user.role,
-        auth::ACCESS_TOKEN_TTL_SECS,
-    )
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "token" })),
-        )
+    let mut transaction = state.pg_pool.begin().await.map_err(|e| {
+        error!("Failed to start login transaction: {}", e);
+        internal_error("Failed to sign in")
     })?;
-    let refresh = auth::create_token(
+    sqlx::query("DELETE FROM refresh_tokens WHERE user_id = $1 AND expires_at < now()")
+        .bind(user.id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|e| {
+            error!("Failed to prune expired refresh tokens: {}", e);
+            internal_error("Failed to sign in")
+        })?;
+    let session = issue_session_tokens(
+        &mut transaction,
         &state.jwt_secret,
         user.id,
         &email,
         &user.role,
-        auth::REFRESH_TOKEN_TTL_SECS,
+        Uuid::new_v4(),
     )
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "refresh" })),
-        )
+    .await
+    .map_err(|e| {
+        error!("Failed to issue login tokens: {:#}", e);
+        internal_error("Failed to sign in")
+    })?;
+    transaction.commit().await.map_err(|e| {
+        error!("Failed to commit login: {}", e);
+        internal_error("Failed to sign in")
     })?;
 
-    Ok(Json(json!({
-        "access_token": access,
-        "refresh_token": refresh,
-        "token_type": "Bearer",
-        "expires_in": auth::ACCESS_TOKEN_TTL_SECS,
-        "user": {
+    Ok(session_response(
+        session.access,
+        session.refresh,
+        json!({
             "id": user.id,
             "email": email,
             "role": user.role,
             "display_name": user.display_name,
-        },
-    })))
+        }),
+    ))
 }
 
 /// Returns whether the server has Google sign-in configured.
@@ -512,6 +657,12 @@ pub async fn google_login(
                 ..user
             }
         } else {
+            if state.registration_mode == RegistrationMode::Disabled {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "Registration is disabled" })),
+                ));
+            }
             let id = Uuid::new_v4();
             sqlx::query("INSERT INTO users (id, email, password_hash, display_name, google_sub, role) VALUES ($1, $2, NULL, $3, $4, 'user')")
                 .bind(id)
@@ -521,7 +672,7 @@ pub async fn google_login(
                 .execute(&mut *transaction)
                 .await
                 .map_err(|error| {
-                    if error.to_string().contains("duplicate") {
+                    if is_unique_violation(&error) {
                         return (
                             StatusCode::CONFLICT,
                             Json(json!({ "error": "Google identity is already linked" })),
@@ -543,54 +694,36 @@ pub async fn google_login(
         }
     };
 
-    transaction.commit().await.map_err(|error| {
-        error!("Failed to commit Google account transaction: {error}");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "Failed to sign in" })),
-        )
+    let session = issue_session_tokens(
+        &mut transaction,
+        &state.jwt_secret,
+        user.id,
+        &user.email,
+        &user.role,
+        Uuid::new_v4(),
+    )
+    .await
+    .map_err(|error| {
+        error!("Failed to issue Google session tokens: {error:#}");
+        internal_error("Failed to sign in")
     })?;
 
-    let access = auth::create_token(
-        &state.jwt_secret,
-        user.id,
-        &user.email,
-        &user.role,
-        auth::ACCESS_TOKEN_TTL_SECS,
-    )
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "token" })),
-        )
-    })?;
-    let refresh = auth::create_token(
-        &state.jwt_secret,
-        user.id,
-        &user.email,
-        &user.role,
-        auth::REFRESH_TOKEN_TTL_SECS,
-    )
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "refresh" })),
-        )
+    transaction.commit().await.map_err(|error| {
+        error!("Failed to commit Google account transaction: {error}");
+        internal_error("Failed to sign in")
     })?;
 
     info!("Google user signed in {}", user.email);
-    Ok(Json(json!({
-        "access_token": access,
-        "refresh_token": refresh,
-        "token_type": "Bearer",
-        "expires_in": auth::ACCESS_TOKEN_TTL_SECS,
-        "user": {
+    Ok(session_response(
+        session.access,
+        session.refresh,
+        json!({
             "id": user.id,
             "email": user.email,
             "role": user.role,
             "display_name": user.display_name,
-        },
-    })))
+        }),
+    ))
 }
 
 fn valid_google_redirect(redirect_uri: &str, client_id: &str) -> bool {
@@ -665,6 +798,38 @@ mod tests {
         mixed.nonce = Some("nonce".to_string());
         assert!(mixed.credential().is_err());
     }
+
+    #[test]
+    fn email_validation_requires_one_at_and_a_dotted_domain() {
+        use super::is_valid_email;
+        assert!(is_valid_email("pudim@example.com"));
+        assert!(is_valid_email("first.last+tag@sub.example.com.br"));
+        for invalid in [
+            "",
+            "pudim",
+            "pudim@",
+            "@example.com",
+            "pudim@example",
+            "pudim@@example.com",
+            "pudim@exa mple.com",
+            "pudim@.example.com",
+            "pudim@example..com",
+            "pudim@example.com.",
+        ] {
+            assert!(!is_valid_email(invalid), "'{invalid}' must be invalid");
+        }
+    }
+
+    #[test]
+    fn password_validation_bounds_length_in_characters() {
+        use super::validate_password;
+        assert!(validate_password("1234567").is_err());
+        assert!(validate_password("12345678").is_ok());
+        assert!(validate_password(&"a".repeat(128)).is_ok());
+        assert!(validate_password(&"a".repeat(129)).is_err());
+        // Multi-byte characters count as one character each.
+        assert!(validate_password("senhação").is_ok());
+    }
 }
 
 /// Refreshes tokens.
@@ -682,73 +847,170 @@ pub async fn refresh(
     State(state): State<AppState>,
     Json(payload): Json<RefreshRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let claims = auth::verify_token(&state.jwt_secret, &payload.refresh_token).map_err(|_| {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "Invalid or expired refresh token" })),
-        )
+    let claims = auth::verify_token(
+        &state.jwt_secret,
+        &payload.refresh_token,
+        TokenKind::Refresh,
+    )
+    .map_err(|_| invalid_refresh_token())?;
+    let token_id = Uuid::parse_str(&claims.jti).map_err(|_| invalid_refresh_token())?;
+
+    let mut transaction = state.pg_pool.begin().await.map_err(|error| {
+        error!("Failed to start token refresh transaction: {error}");
+        internal_error("Failed to refresh session")
     })?;
 
-    let user_id = Uuid::parse_str(&claims.sub).map_err(|_| {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "Invalid token subject" })),
-        )
+    #[derive(sqlx::FromRow)]
+    struct RefreshRow {
+        family_id: Uuid,
+        user_id: Uuid,
+        token_hash: String,
+        revoked_at: Option<DateTime<Utc>>,
+        replaced_by_id: Option<Uuid>,
+    }
+
+    let row: Option<RefreshRow> = sqlx::query_as(
+        "SELECT family_id, user_id, token_hash, revoked_at, replaced_by_id
+         FROM refresh_tokens
+         WHERE id = $1
+         FOR UPDATE",
+    )
+    .bind(token_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| {
+        error!("Failed to load refresh token: {error}");
+        internal_error("Failed to refresh session")
     })?;
 
-    let display_name: Option<String> =
-        sqlx::query_scalar("SELECT display_name FROM users WHERE id = $1")
-            .bind(user_id)
-            .fetch_optional(&state.pg_pool)
+    let Some(row) = row else {
+        return Err(invalid_refresh_token());
+    };
+    if row.token_hash != auth::hash_token(&payload.refresh_token) {
+        return Err(invalid_refresh_token());
+    }
+
+    // A rotated token may be replayed once within the grace window (concurrent
+    // tabs); a replay after the window is treated as theft and revokes the family.
+    let grace_replay = if let Some(revoked_at) = row.revoked_at {
+        let within_grace = row.replaced_by_id.is_some()
+            && Utc::now().signed_duration_since(revoked_at)
+                <= chrono::Duration::seconds(REFRESH_GRACE_SECS);
+        if !within_grace {
+            sqlx::query(
+                "UPDATE refresh_tokens SET revoked_at = now()
+                 WHERE family_id = $1 AND revoked_at IS NULL",
+            )
+            .bind(row.family_id)
+            .execute(&mut *transaction)
             .await
             .map_err(|error| {
-                error!("Failed to load display name during token refresh: {error}");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": "Failed to refresh session" })),
-                )
-            })?
-            .flatten();
+                error!("Failed to revoke refresh token family: {error}");
+                internal_error("Failed to refresh session")
+            })?;
+            transaction.commit().await.map_err(|error| {
+                error!("Failed to commit token family revocation: {error}");
+                internal_error("Failed to refresh session")
+            })?;
+            warn!(
+                "Refresh token reuse detected for user {}; revoked token family {}",
+                row.user_id, row.family_id
+            );
+            return Err(invalid_refresh_token());
+        }
+        true
+    } else {
+        false
+    };
 
-    let access = auth::create_token(
-        &state.jwt_secret,
-        user_id,
-        &claims.email,
-        &claims.role,
-        auth::ACCESS_TOKEN_TTL_SECS,
-    )
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "token" })),
+    #[derive(sqlx::FromRow)]
+    struct UserRow {
+        email: String,
+        display_name: Option<String>,
+        role: String,
+    }
+
+    let user: Option<UserRow> =
+        sqlx::query_as("SELECT email, display_name, role FROM users WHERE id = $1")
+            .bind(row.user_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|error| {
+                error!("Failed to load user during token refresh: {error}");
+                internal_error("Failed to refresh session")
+            })?;
+
+    let Some(user) = user else {
+        sqlx::query(
+            "UPDATE refresh_tokens SET revoked_at = now()
+             WHERE family_id = $1 AND revoked_at IS NULL",
         )
-    })?;
-    let refresh = auth::create_token(
+        .bind(row.family_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| {
+            error!("Failed to revoke orphaned token family: {error}");
+            internal_error("Failed to refresh session")
+        })?;
+        transaction.commit().await.map_err(|error| {
+            error!("Failed to commit orphaned token family revocation: {error}");
+            internal_error("Failed to refresh session")
+        })?;
+        return Err(invalid_refresh_token());
+    };
+
+    sqlx::query("DELETE FROM refresh_tokens WHERE user_id = $1 AND expires_at < now()")
+        .bind(row.user_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| {
+            error!("Failed to prune expired refresh tokens: {error}");
+            internal_error("Failed to refresh session")
+        })?;
+
+    let session = issue_session_tokens(
+        &mut transaction,
         &state.jwt_secret,
-        user_id,
-        &claims.email,
-        &claims.role,
-        auth::REFRESH_TOKEN_TTL_SECS,
+        row.user_id,
+        &user.email,
+        &user.role,
+        row.family_id,
     )
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "refresh" })),
-        )
+    .await
+    .map_err(|error| {
+        error!("Failed to issue rotated session tokens: {error:#}");
+        internal_error("Failed to refresh session")
     })?;
 
-    Ok(Json(json!({
-        "access_token": access,
-        "refresh_token": refresh,
-        "token_type": "Bearer",
-        "expires_in": auth::ACCESS_TOKEN_TTL_SECS,
-        "user": {
-            "id": user_id,
-            "email": claims.email,
-            "role": claims.role,
-            "display_name": display_name,
-        },
-    })))
+    if !grace_replay {
+        sqlx::query(
+            "UPDATE refresh_tokens SET revoked_at = now(), replaced_by_id = $2 WHERE id = $1",
+        )
+        .bind(token_id)
+        .bind(session.refresh_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| {
+            error!("Failed to mark refresh token as rotated: {error}");
+            internal_error("Failed to refresh session")
+        })?;
+    }
+
+    transaction.commit().await.map_err(|error| {
+        error!("Failed to commit token rotation: {error}");
+        internal_error("Failed to refresh session")
+    })?;
+
+    Ok(session_response(
+        session.access,
+        session.refresh,
+        json!({
+            "id": row.user_id,
+            "email": user.email,
+            "role": user.role,
+            "display_name": user.display_name,
+        }),
+    ))
 }
 
 /// Returns current user info from Bearer token.
@@ -763,50 +1025,43 @@ pub async fn refresh(
 )]
 pub async fn me(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
+    Extension(claims): Extension<auth::Claims>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let token = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or_else(|| {
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": "Missing Bearer" })),
-            )
-        })?;
-
-    let claims = auth::verify_token(&state.jwt_secret, token).map_err(|_| {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "Invalid or expired token" })),
-        )
-    })?;
-
     let user_id = Uuid::parse_str(&claims.sub).map_err(|_| {
         (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "Invalid token subject" })),
         )
     })?;
-    let display_name: Option<String> =
-        sqlx::query_scalar("SELECT display_name FROM users WHERE id = $1")
+
+    #[derive(sqlx::FromRow)]
+    struct UserRow {
+        email: String,
+        role: String,
+        display_name: Option<String>,
+    }
+
+    let user: Option<UserRow> =
+        sqlx::query_as("SELECT email, role, display_name FROM users WHERE id = $1")
             .bind(user_id)
             .fetch_optional(&state.pg_pool)
             .await
             .map_err(|error| {
                 error!("Failed to load current user: {error}");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": "Failed to load current user" })),
-                )
-            })?
-            .flatten();
+                internal_error("Failed to load current user")
+            })?;
+
+    let Some(user) = user else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Invalid or expired token" })),
+        ));
+    };
 
     Ok(Json(json!({
         "id": user_id,
-        "email": claims.email,
-        "role": claims.role,
-        "display_name": display_name,
+        "email": user.email,
+        "role": user.role,
+        "display_name": user.display_name,
     })))
 }

@@ -84,8 +84,14 @@ client-facing container. The native clients talk to the backend directly.
 | `rabbitmq` | `rabbitmq:4.3.5-management-alpine` | 5672, 15672 | Event broker + management UI |
 | `backend` | `backend/Dockerfile` | 3000 | API, migrations, metrics |
 | `web` | `desktop/Dockerfile.web` | 5173 | Browser SPA + same-origin API proxy |
-| `prometheus` | `prom/prometheus:v2.53.0` | 9090 | Metrics storage |
-| `grafana` | `grafana/grafana:11.1.0` | 3001 | Provisioned dashboard |
+| `prometheus` | `prom/prometheus:v2.53.0` | 9090 (opt-in) | Metrics storage (`--profile observability`) |
+| `grafana` | `grafana/grafana:11.1.0` | 3001 (opt-in) | Provisioned dashboard (`--profile observability`) |
+
+Infrastructure ports (`postgres`, `rabbitmq`, `prometheus`, `grafana`) bind to
+`127.0.0.1` in the development Compose file. Only `backend` and `web` stay
+reachable on the LAN for local testing. The hardened production stack lives in
+`deploy/compose.prod.yml` and is described in
+[`docs/runbooks/deployment.md`](runbooks/deployment.md).
 
 The Terraform under `infra/` is a draft for now and does not deploy anything.
 
@@ -97,24 +103,36 @@ outermost first: CORS, tracing, deprecation, rate limit, auth, then the handler.
 
 ```mermaid
 flowchart TD
-    Req["HTTP request"] --> Cors["CorsLayer (permissive)"]
+    Req["HTTP request"] --> Cors["CorsLayer (configured allowlist)"]
     Cors --> Trace["TraceLayer (tracing spans)"]
-    Trace --> Dep["Deprecation middleware<br/>Sunset/Deprecation/Link on /api/ledger/transactions"]
-    Dep --> RL{"Rate limit (writes only)<br/>keyed by first X-Forwarded-For"}
-    RL -->|"over limit"| TooMany["429 Too Many Requests"]
-    RL -->|"login 10/min, other writes 120/min"| Auth{"Auth middleware<br/>public: /api/auth/*, /health, /metrics"}
+    Trace --> Timeout["TimeoutLayer (REQUEST_TIMEOUT_SECS)"]
+    Timeout --> Dep["Deprecation middleware<br/>Sunset/Deprecation/Link on /api/ledger/transactions"]
+    Dep --> RL{"Rate limit (writes only)<br/>per-route bucket, trusted client IP"}
+    RL -->|"over limit"| TooMany["429 Too Many Requests<br/>+ Retry-After"]
+    RL -->|"login/google 10/min, register 10/h,<br/>refresh 60/min, other writes 120/min"| Auth{"Auth middleware<br/>public: exact auth/health paths"}
     Auth -->|"missing or invalid Bearer"| Unauth["401 Unauthorized"]
-    Auth -->|"JWT claims injected"| Routes["Route handlers (backend/src/routes/*)"]
+    Auth -->|"access JWT claims injected"| Routes["Route handlers (backend/src/routes/*)"]
     Routes --> Domain["Domain helpers: ledger, transaction_ledger,<br/>receipt_scanner/ocr, nfce_portal, reconciliation_parser"]
     Domain --> Pool[("SQLx PostgreSQL pool")]
-    Routes --> Metrics["Prometheus recorder (/metrics)"]
-    Domain --> Pub["EventPublisher"]
+    Routes --> Metrics["Prometheus recorder (/metrics, gated)"]
+    Domain --> Pub["EventPublisher (optional)"]
     Pub --> RMQ[("finance.ledger.transactions")]
 ```
 
+CORS only allows the origins configured in `CORS_ALLOWED_ORIGINS` (Tauri
+WebView origins are always accepted in addition) and never allows credentials.
 Rate limiting sits before auth on purpose, so that login attempts are limited
-too. `/health` returns 503 only when PostgreSQL is unreachable. RabbitMQ shows up
-as `connected` or `connecting` and never fails the check on its own.
+too; forwarded client IPs are only trusted when `TRUST_PROXY_HEADERS=true`, and
+the right-most `X-Forwarded-For` entry wins. The public-route check is an exact
+list (`/api/auth/login`, `/api/auth/register`, `/api/auth/refresh`,
+`/api/auth/google`, `/api/auth/providers`, `/health`, `/livez`, `/readyz`,
+`/metrics`), so `/api/auth/me` and every other route require an access token.
+
+`/livez` answers 200 without touching dependencies. `/readyz` checks PostgreSQL
+only and returns 503 when it is down. `/health` reports database and RabbitMQ
+state: RabbitMQ is `disabled` when `EVENTS_ENABLED=false`, `connected`, or
+`connecting`, and never fails the check on its own. Swagger UI/`/api-docs` and
+`/metrics` are only mounted when `ENABLE_API_DOCS` / `METRICS_ENABLED` are on.
 
 ## Core data model
 
@@ -363,35 +381,52 @@ Clippy for both the Tauri core and the Android plugin.
 ## Configuration and operations
 
 All backend configuration is environment variables, read in
-`backend/src/config.rs` (only `DATABASE_URL` is mandatory). Compose reads the root
-`.env`, and `scripts/run.sh` sources it for local runs.
+`backend/src/config.rs` (`DATABASE_URL` is mandatory; `APP_ENV=production`
+additionally requires a strong `JWT_SECRET` and explicit `CORS_ALLOWED_ORIGINS`,
+and fails fast when validation fails). Compose reads the root `.env`,
+`scripts/run.sh` sources it for local runs, and the production stack reads
+`deploy/.env` (see [`docs/runbooks/deployment.md`](runbooks/deployment.md)).
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `APP_ENV` | `development` | `production` turns on fail-fast validation and hardened defaults |
 | `DATABASE_URL` | not set (required) | PostgreSQL connection string |
 | `DATABASE_POOL_MAX_CONNECTIONS` | `10` | SQLx pool size |
 | `DATABASE_POOL_ACQUIRE_TIMEOUT_SECS` | `10` | Pool acquisition timeout |
-| `RABBITMQ_URL` | `amqp://pudim:pudim@localhost:5672` | Broker connection |
-| `JWT_SECRET` | dev placeholder | JWT signing key (changing it invalidates sessions) |
+| `RABBITMQ_URL` | dev URL when events on; required in production | Broker connection (ignored when `EVENTS_ENABLED=false`) |
+| `EVENTS_ENABLED` | `true` in dev, `false` in prod | RabbitMQ publishing and retry task |
+| `JWT_SECRET` | dev placeholder; required and validated in production | JWT signing key (≥32 chars, not a placeholder; changing it invalidates sessions) |
+| `CORS_ALLOWED_ORIGINS` | dev localhost + Tauri origins; required in prod | Comma-separated exact origins; `*` and `http://` (in prod) are rejected |
+| `ENABLE_API_DOCS` | `true` in dev, `false` in prod | Swagger UI and `/api-docs` |
+| `METRICS_ENABLED` | `true` in dev, `false` in prod | Prometheus `/metrics` |
+| `REGISTRATION_MODE` | `open` in dev, `disabled` in prod | `open` or `disabled` (also blocks new Google provisioning) |
+| `TRUST_PROXY_HEADERS` | `false` | Trust right-most `X-Forwarded-For` / `X-Real-IP` for rate limiting |
+| `REQUEST_TIMEOUT_SECS` | `30` | Per-request timeout layer |
 | `GOOGLE_CLIENT_IDS` | empty (disabled) | Accepted public OAuth client IDs |
 | `GOOGLE_CLIENT_SECRET_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | unset | Desktop authorization-code exchange |
 | `SERVER_HOST` / `SERVER_PORT` | `0.0.0.0` / `3000` | Bind address |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4317` | Trace export |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset (disabled) | Trace export; an exporter is created only when set |
 | `RUST_LOG` | `backend=debug,tower_http=debug` | Log filter |
 | `VITE_API_BASE_URL` | empty | Baked into the web build. An empty value means same-origin proxy |
 | `*_PORT` (`WEB_PORT`, `PG_PORT`, `BACKEND_PORT`, …) | see Compose | Host port overrides |
 
 - **Migrations** are applied automatically at startup by `sqlx::migrate!`. The
   schema lives in `backend/migrations/`.
-- **Backups**: `./scripts/backup.sh` writes a timestamped dump to `backups/`.
-  Scheduling, retention, encryption, and restore testing are left to the
-  deployment.
+- **Tokens**: access and refresh JWTs carry `typ` (`access`/`refresh`) and `jti`;
+  refresh tokens are stored (hashed) in `refresh_tokens`, rotate on every use, and
+  are rejected as Bearer access tokens. Replaying a rotated refresh token outside
+  a 60-second grace window revokes the whole token family.
+- **Backups**: `./scripts/backup.sh` writes a timestamped, optionally
+  AES-256-encrypted dump to `backups/` (`chmod 600`), and `./scripts/restore.sh`
+  restores it (`RESTORE_FORCE=1` skips confirmation). Scheduling, retention,
+  off-host copies, and restore testing are left to the deployment.
 - **Observability**: `/metrics` exposes `pudim_ledger_transactions_total`,
   `pudim_ledger_event_publish_failures_total`, `pudim_db_pool_active_connections`,
-  and `pudim_rabbitmq_connected`. Prometheus scrapes `backend:3000/metrics`, and
-  Grafana is provisioned from `infra/grafana-dashboard.json`. The repository ships
-  **no** Alertmanager or blackbox exporter.
-- **Failure behaviour**: when PostgreSQL is down, `/health` returns 503 and writes
-  fail. When RabbitMQ is down, writes still succeed, `/health` reports
-  `connecting`, publish failures bump a counter, and the events stay in PostgreSQL
-  for manual replay.
+  and `pudim_rabbitmq_connected`. It is on in development, off in production
+  unless `METRICS_ENABLED=true`, and blocked by the production gateway. Prometheus
+  and Grafana Compose services are opt-in via `--profile observability`. The
+  repository ships **no** Alertmanager or blackbox exporter.
+- **Failure behaviour**: when PostgreSQL is down, `/health` and `/readyz` return
+  503 and writes fail. When RabbitMQ is down (or disabled), writes still succeed,
+  `/health` reports `connecting` or `disabled`, publish failures bump a counter,
+  and the events stay in PostgreSQL for manual replay.

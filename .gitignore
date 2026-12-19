@@ -19,6 +19,7 @@ backend/**/*.rs.bk
 # Docker
 *.env
 !*.env.example
+deploy/.env
 
 # Terraform
 infra/.terraform/

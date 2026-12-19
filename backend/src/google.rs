@@ -64,7 +64,11 @@ impl GoogleVerifier {
         client_secret_client_id: Option<String>,
     ) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .expect("Failed to build Google HTTP client"),
             client_ids,
             client_secret,
             client_secret_client_id,

@@ -91,6 +91,19 @@ check_desktop() {
     else
         fail "Typecheck failed"
     fi
+
+    step "Desktop: audit (high/critical)"
+    if npm audit --audit-level=high > /dev/null 2>&1; then
+        ok "npm audit passed"
+    else
+        npm audit --audit-level=high || true
+        fail "npm audit found high/critical vulnerabilities"
+    fi
+
+    step "Desktop: server URL normalization smoke"
+    npm run test:server-url > /dev/null 2>&1 \
+        && ok "Server URL smoke passed" \
+        || fail "Server URL smoke failed"
 }
 
 check_desktop_tests() {
