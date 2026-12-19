@@ -4,6 +4,7 @@
 # Usage:
 #   ./scripts/restore.sh backups/pudimfinance-<stamp>.sql
 #   BACKUP_PASSPHRASE='...' ./scripts/restore.sh backups/pudimfinance-<stamp>.sql.enc
+#   BACKUP_PASSPHRASE_FILE=~/.config/pudimfinance-backup.pass ./scripts/restore.sh <file>
 #   COMPOSE_FILE=deploy/compose.prod.yml COMPOSE_ENV_FILE=deploy/.env ./scripts/restore.sh <file>
 #
 # The target database is dropped and recreated, so the backend is stopped first
@@ -49,8 +50,16 @@ TMP="$(mktemp)"
 trap 'rm -f "$TMP"' EXIT
 
 if [[ "$INPUT" == *.enc ]]; then
+    if [ -z "${BACKUP_PASSPHRASE:-}" ] && [ -n "${BACKUP_PASSPHRASE_FILE:-}" ]; then
+        if [ ! -r "$BACKUP_PASSPHRASE_FILE" ]; then
+            echo "Cannot read BACKUP_PASSPHRASE_FILE: ${BACKUP_PASSPHRASE_FILE}" >&2
+            exit 2
+        fi
+        BACKUP_PASSPHRASE="$(<"$BACKUP_PASSPHRASE_FILE")"
+        export BACKUP_PASSPHRASE
+    fi
     if [ -z "${BACKUP_PASSPHRASE:-}" ]; then
-        echo "BACKUP_PASSPHRASE is required to decrypt ${INPUT}" >&2
+        echo "BACKUP_PASSPHRASE or BACKUP_PASSPHRASE_FILE is required to decrypt ${INPUT}" >&2
         exit 2
     fi
     openssl enc -d -aes-256-cbc -pbkdf2 -pass env:BACKUP_PASSPHRASE -in "$INPUT" > "$TMP"

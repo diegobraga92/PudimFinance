@@ -259,8 +259,14 @@
           "200": {
             "description": "Google login successful"
           },
+          "400": {
+            "description": "Invalid Google credential or redirect URI"
+          },
           "401": {
             "description": "Invalid Google authorization"
+          },
+          "403": {
+            "description": "Registration is disabled for a new Google user"
           },
           "409": {
             "description": "Google account conflicts with an existing identity"
@@ -382,6 +388,9 @@
           },
           "400": {
             "description": "Invalid registration payload"
+          },
+          "403": {
+            "description": "Registration is disabled"
           },
           "409": {
             "description": "Email already registered"

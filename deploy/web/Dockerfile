@@ -22,7 +22,13 @@ ENV VITE_API_BASE_URL=${VITE_API_BASE_URL}
 
 RUN npm run build
 
-FROM nginxinc/nginx-unprivileged:1.27-alpine AS runtime
+FROM nginxinc/nginx-unprivileged:1.31-alpine AS runtime
+
+# Pull Alpine security updates on top of the base image; the upstream image is
+# only rebuilt periodically, while the nginx branch receives patches in between.
+USER root
+RUN apk upgrade --no-cache
+USER 101
 
 COPY deploy/web/nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=builder /repo/desktop/dist /usr/share/nginx/html

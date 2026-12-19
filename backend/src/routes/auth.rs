@@ -282,6 +282,7 @@ async fn issue_session_tokens(
     responses(
         (status = 201, description = "User registered"),
         (status = 400, description = "Invalid registration payload"),
+        (status = 403, description = "Registration is disabled"),
         (status = 409, description = "Email already registered"),
     ),
 )]
@@ -503,7 +504,9 @@ pub async fn providers(
     request_body = GoogleAuthRequest,
     responses(
         (status = 200, description = "Google login successful"),
+        (status = 400, description = "Invalid Google credential or redirect URI"),
         (status = 401, description = "Invalid Google authorization"),
+        (status = 403, description = "Registration is disabled for a new Google user"),
         (status = 409, description = "Google account conflicts with an existing identity"),
         (status = 503, description = "Google sign-in is not configured"),
     ),

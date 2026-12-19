@@ -147,9 +147,11 @@ The client stores the backend address independently of the bundle:
 - For the Compose browser client, same-origin nginx routing requires no client-side server address.
 - If unset, native clients use `VITE_API_BASE_URL` when present, otherwise `http://localhost:3000`.
 
-For a LAN deployment, set `BACKEND_PORT`, `WEB_PORT`, and the other host-port
-variables in `.env`, then configure native clients with the server's LAN address.
-See [`docs/runbooks/deployment.md`](docs/runbooks/deployment.md).
+For the local/LAN development stack, run `docker compose up --build web`, set
+`BACKEND_PORT`, `WEB_PORT`, and the other host-port variables in the root `.env`,
+then configure native clients with the server's LAN address. For the hardened
+private deployment on a single free-tier VM behind Tailscale, follow
+[`docs/runbooks/deployment.md`](docs/runbooks/deployment.md).
 
 ## Main features
 

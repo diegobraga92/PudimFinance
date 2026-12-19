@@ -10,6 +10,9 @@
 # Optional encryption with AES-256 (the passphrase is read from the environment
 # and never stored by this script):
 #   BACKUP_PASSPHRASE='...' ./scripts/backup.sh  -> backups/pudimfinance-<ts>.sql.enc
+# For scheduled runs, point BACKUP_PASSPHRASE_FILE at a mode-600 file instead of
+# putting the passphrase in the crontab:
+#   BACKUP_PASSPHRASE_FILE=~/.config/pudimfinance-backup.pass ./scripts/backup.sh
 set -euo pipefail
 umask 077
 
@@ -27,6 +30,19 @@ fi
 DB_SERVICE="${BACKUP_SERVICE:-postgres}"
 DB_USER="${BACKUP_USER:-${POSTGRES_USER:-pudim}}"
 DB_NAME="${BACKUP_DB_NAME:-${POSTGRES_DB:-pudimfinance}}"
+
+if [ -z "${BACKUP_PASSPHRASE:-}" ] && [ -n "${BACKUP_PASSPHRASE_FILE:-}" ]; then
+    if [ ! -r "$BACKUP_PASSPHRASE_FILE" ]; then
+        echo "Cannot read BACKUP_PASSPHRASE_FILE: ${BACKUP_PASSPHRASE_FILE}" >&2
+        exit 2
+    fi
+    BACKUP_PASSPHRASE="$(<"$BACKUP_PASSPHRASE_FILE")"
+    if [ -z "$BACKUP_PASSPHRASE" ]; then
+        echo "BACKUP_PASSPHRASE_FILE is empty: ${BACKUP_PASSPHRASE_FILE}" >&2
+        exit 2
+    fi
+    export BACKUP_PASSPHRASE
+fi
 
 compose() {
     if [ -n "$COMPOSE_ENV_FILE" ]; then

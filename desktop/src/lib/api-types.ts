@@ -3402,8 +3402,22 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Invalid Google credential or redirect URI */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Invalid Google authorization */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Registration is disabled for a new Google user */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3555,6 +3569,13 @@ export interface operations {
             };
             /** @description Invalid registration payload */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Registration is disabled */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
